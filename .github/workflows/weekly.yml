@@ -33,7 +33,6 @@ env:
   MEGATRON_REPOSITORY: ${{ vars.MEGATRON_REPOSITORY || 'HYGON-AI/Megatron-LM-das' }}
   MEGATRON_REF: ${{ inputs.megatron_ref || vars.MEGATRON_REF || 'core_v0.19.2' }}
   MEGATRON_TEST_BUCKET: ${{ inputs.megatron_bucket || vars.MEGATRON_TEST_BUCKET }}
-  DTK_ROOT: /opt/dtk
   HARBOR_SITE: ${{ vars.HARBOR_SITE }}
   HARBOR_NAMESPACE: ${{ vars.HARBOR_NAMESPACE }}
   PYPI_URL: ${{ vars.PYPI_URL }}
@@ -41,49 +40,25 @@ env:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: hygon-cpu
     outputs:
       torch_sha: ${{ steps.refs.outputs.torch_sha }}
       megatron_sha: ${{ steps.refs.outputs.megatron_sha }}
       megatron_bucket: ${{ steps.refs.outputs.megatron_bucket }}
     steps:
-      - name: Validate configuration
+      - name: Checkout weekly scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate configuration and resolve source commits
+        id: refs
+        uses: actions/github-script@v7
         env:
           RCCL_TEST: ${{ vars.RCCL_TEST }}
           RUN_NHC: ${{ vars.RUN_NHC }}
-        run: |
-          for name in HARBOR_SITE HARBOR_NAMESPACE PYPI_URL RESOURCE_SERVER_URL RCCL_TEST RUN_NHC; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::Repository variable ${name} is required"
-              exit 1
-            fi
-          done
-
-      - name: Resolve source commits
-        id: refs
-        uses: actions/github-script@v7
         with:
-          script: |
-            async function resolve(repository, ref) {
-              const [owner, repo] = repository.split('/');
-              const { data } = await github.rest.repos.getCommit({ owner, repo, ref });
-              return data.sha;
-            }
-            const torch = await resolve(process.env.TORCH_REPOSITORY, process.env.TORCH_REF);
-            const megatron = await resolve(process.env.MEGATRON_REPOSITORY, process.env.MEGATRON_REF);
-            const bucket = process.env.MEGATRON_TEST_BUCKET || '';
-            if (/[\r\n]/.test(bucket)) {
-              throw new Error('MEGATRON_TEST_BUCKET must be a single test path or nodeid');
-            }
-            core.setOutput('torch_sha', torch);
-            core.setOutput('megatron_sha', megatron);
-            core.setOutput('megatron_bucket', bucket);
-            await core.summary.addHeading('Weekly sources')
-              .addList([
-                `Torch: ${process.env.TORCH_REPOSITORY}@${torch}`,
-                `Megatron: ${process.env.MEGATRON_REPOSITORY}@${megatron}`,
-                `Megatron bucket: ${bucket || 'not configured (test job skipped)'}`,
-              ]).write();
+          script: await require('./scripts/plan.js')({ github, core });
 
   build-torch:
     name: Build Torch wheel (DTK 26.10, Python 3.12)
@@ -92,17 +67,15 @@ jobs:
     timeout-minutes: 480
     container:
       image: ${{ vars.HARBOR_SITE }}/dev/dev:rockylinux8.6-mpi5.0-gcc13.3-cmake3.29-py3.12-mkl2024.2.0.664
-    env:
-      DTK_PKG_URL: ${{ vars.RESOURCE_SERVER_URL }}/dtk-pkg/dtk26.10/DTK-26.10-CentOS8.5-x86_64.tar.gz
-      MAGMA_URL: ${{ vars.RESOURCE_SERVER_URL }}/thirdparty/pytorch/magma_v2.8.0-hip_DTK26.10/MAGMA-v2.8.0_hip.dtk26.10-16Oct2026.tar.gz
-      BUILD_PIP_INDEX_URL: ${{ vars.PYPI_URL }}/nightly/dtk2610/+simple/
-      PIP_INDEX_URL: ${{ vars.PYPI_URL }}/nightly/dtk2610/+simple/
-      USE_GLOG: '1'
-      MAX_JOBS: '32'
     outputs:
       wheel_version: ${{ steps.wheel.outputs.wheel_version }}
       torch_version: ${{ steps.wheel.outputs.torch_version }}
     steps:
+      - name: Checkout weekly scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Checkout Torch source
         uses: actions/checkout@v4
         with:
@@ -111,47 +84,9 @@ jobs:
           path: torch-source
           persist-credentials: false
 
-      - name: Configure package index
-        run: |
-          host="${PIP_INDEX_URL#*://}"
-          echo "PIP_TRUSTED_HOST=${host%%[:/]*}" >> "$GITHUB_ENV"
-          echo "BUILD_PIP_TRUSTED_HOST=${host%%[:/]*}" >> "$GITHUB_ENV"
-
-      - name: Install DTK
-        run: |
-          stage=$(mktemp -d)
-          trap 'rm -rf -- "$stage"' EXIT
-          wget --quiet --output-document="$stage/dtk.tar.gz" -- "$DTK_PKG_URL"
-          mkdir -p "$stage/extract"
-          tar -xzf "$stage/dtk.tar.gz" -C "$stage/extract"
-          version_file=$(find "$stage/extract" -type f -path '*/.info/rocm_version' -print -quit)
-          test -n "$version_file"
-          mkdir -p "$DTK_ROOT"
-          cp -a "${version_file%/.info/rocm_version}/." "$DTK_ROOT/"
-
       - name: Build manylinux wheel
-        working-directory: torch-source
-        run: |
-          bash scripts/build_hcu.sh
-          MANYLINUX_OUTPUT_DIR="$PWD/dist" bash scripts/build_hcu_manylinux.sh
-
-      - name: Identify wheel
         id: wheel
-        working-directory: torch-source
-        run: |
-          shopt -s nullglob
-          wheels=(dist/torch-*-cp312-cp312-*manylinux*.whl)
-          if (( ${#wheels[@]} != 1 )); then
-            echo "Expected exactly one Torch Python 3.12 manylinux wheel, found ${#wheels[@]}" >&2
-            exit 1
-          fi
-          wheel_version=$(basename "${wheels[0]}" | cut -d- -f2)
-          torch_version=$(head -n 1 version.txt | tr -d '\r')
-          [[ "$torch_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$wheel_version" == "$torch_version" || "$wheel_version" == "$torch_version+"* ]]
-          echo "wheel_version=$wheel_version" >> "$GITHUB_OUTPUT"
-          echo "torch_version=$torch_version" >> "$GITHUB_OUTPUT"
-          echo "Wheel: ${wheels[0]}" >> "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/build_torch.sh
 
       - name: Upload Torch wheel
         uses: actions/upload-artifact@v4
@@ -176,7 +111,7 @@ jobs:
       RCCL_TEST: ${{ vars.RCCL_TEST }}
       RUN_NHC: ${{ vars.RUN_NHC }}
     outputs:
-      image: ${{ steps.push.outputs.image }}
+      image: ${{ steps.image.outputs.image }}
     steps:
       - name: Checkout weekly scripts
         uses: actions/checkout@v4
@@ -205,201 +140,38 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
 
-      - name: Build image
-        run: |
-          shopt -s nullglob
-          wheels=(torch-wheel/*.whl)
-          (( ${#wheels[@]} == 1 ))
-          [[ "$(basename "${wheels[0]}")" == "torch-${WHEEL_VERSION}-"* ]]
-          python3 scripts/prepare_megatron_dockerfile.py \
-            megatron-source/docker/Dockerfile megatron-source/docker/Dockerfile.weekly
-          image="${HARBOR_SITE}/${HARBOR_NAMESPACE}/megatron-weekly:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "WEEKLY_IMAGE=${image}" >> "$GITHUB_ENV"
-          docker buildx build --load --no-cache --network=host \
-            --build-context "weekly_torch_wheel=${PWD}/torch-wheel" \
-            --build-arg "BASE_IMAGE=${HARBOR_SITE}/hcu/base/dtk:26.10-ubuntu22.04-py3.12" \
-            --build-arg "PIP_INDEX_URL=${PYPI_URL%/}/nightly/dtk2610/+simple/" \
-            --build-arg "RESOURCE_SERVER_URL=${RESOURCE_SERVER_URL}" \
-            --build-arg "BUILD_TIME=$(date -u +%Y%m%d-%H%M)" \
-            --build-arg "TORCH_VERSION=${TORCH_VERSION}" \
-            --build-arg "WEEKLY_TORCH_WHEEL_VERSION=${WHEEL_VERSION}" \
-            --build-arg "RCCL_TEST=${RCCL_TEST}" \
-            --build-arg "RCCL_TESTS_COMMIT=155f4748e6de7ce3ab54a0bf09931d9316262260" \
-            --build-arg "RCCL_GPU_TARGETS=gfx936 gfx938" \
-            --build-arg "RUN_NHC=${RUN_NHC}" \
-            --build-arg "RUN_NHC_COMMIT=3e0016b4a999ca43638ff2009d8a315ede8f2f7f" \
-            --label "org.opencontainers.image.revision=${MEGATRON_SHA}" \
-            --label "hcu.weekly.torch.commit=${TORCH_SHA}" \
-            --label "hcu.weekly.torch.version=${WHEEL_VERSION}" \
-            -t "$image" -f megatron-source/docker/Dockerfile.weekly megatron-source
-
-      - name: Verify installed Torch wheel
-        run: |
-          docker run --rm -i --entrypoint python3 "$WEEKLY_IMAGE" \
-            -I - "$WHEEL_VERSION" "$TORCH_SHA" < scripts/verify_torch.py
-
-      - name: Push image and resolve digest
-        id: push
-        run: |
-          log=$(mktemp)
-          trap 'rm -f -- "$log"' EXIT
-          docker push "$WEEKLY_IMAGE" 2>&1 | tee "$log"
-          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$log" | tail -1)
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          image="${WEEKLY_IMAGE%:*}@${digest}"
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "Megatron weekly image: \`${image}\`" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clean local build image
-        if: always()
-        run: |
-          if [[ -n "${WEEKLY_IMAGE:-}" ]]; then
-            docker image rm "$WEEKLY_IMAGE" || true
-          fi
+      - name: Build, verify and push image
+        id: image
+        run: bash scripts/build_megatron_image.sh
 
   torch-full:
-    name: Torch full test in Megatron image
     needs: [plan, build-torch, build-megatron-image]
-    runs-on: hygon-bw1100-8card
-    timeout-minutes: 4320
-    container:
+    uses: ./.github/workflows/torch-full.yml
+    with:
       image: ${{ needs.build-megatron-image.outputs.image }}
-    env:
-      WHEEL_VERSION: ${{ needs.build-torch.outputs.wheel_version }}
-      TORCH_SHA: ${{ needs.plan.outputs.torch_sha }}
-      HCU_BASELINE_TYPE: nmz
-      HCU_BASELINE_DTK_VERSION: '2610'
-      HCU_CI_INDEX_URL: ${{ vars.PYPI_URL }}/nightly/dtk2610/+simple/
-      HCU_CI_INTERNAL_REQUIREMENTS_INDEX_URL: ${{ vars.PYPI_URL }}/nightly/dtk2610/+simple/
-      HCU_TORCH_CI_VERSION: ${{ vars.HCU_TORCH_CI_VERSION || '0.5.10' }}
-      PYTHONPATH: ''
-    steps:
-      - name: Checkout weekly scripts
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Checkout the compiled Torch commit
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.TORCH_REPOSITORY }}
-          ref: ${{ needs.plan.outputs.torch_sha }}
-          path: torch-source
-          persist-credentials: false
-
-      - name: Verify image and install test runner
-        run: |
-          source /opt/dtk/env.sh
-          python3 -I scripts/verify_torch.py "$WHEEL_VERSION" "$TORCH_SHA" --check-devices
-          host="${HCU_CI_INDEX_URL#*://}"
-          python3 -m pip install --no-deps --index-url "$HCU_CI_INDEX_URL" \
-            --trusted-host "${host%%[:/]*}" "hcu-torch-ci==${HCU_TORCH_CI_VERSION}"
-
-      - name: Run full test
-        env:
-          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-        run: |
-          source /opt/dtk/env.sh
-          hcu-torch-ci run --mode full --repo "$PWD/torch-source" \
-            --skip-installed-dependencies --devices 0,1,2,3,4,5,6,7 \
-            --report-dir test-reports/full --policy report-only
-
-      - name: Verify Torch and write test summary
-        if: always()
-        run: |
-          if [[ -f scripts/verify_torch.py ]]; then
-            python3 -I scripts/verify_torch.py "$WHEEL_VERSION" "$TORCH_SHA"
-          fi
-          if [[ -d torch-source/test-reports ]]; then
-            while IFS= read -r summary; do
-              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-              printf '\n' >> "$GITHUB_STEP_SUMMARY"
-            done < <(find torch-source/test-reports -name summary.md -type f | sort)
-          fi
-
-      - name: Upload full test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: torch-full-reports
-          path: torch-source/test-reports/
-          if-no-files-found: warn
-          retention-days: 14
-          overwrite: true
+      torch_repository: ${{ vars.TORCH_REPOSITORY || 'HYGON-AI/pytorch-das' }}
+      torch_sha: ${{ needs.plan.outputs.torch_sha }}
+      wheel_version: ${{ needs.build-torch.outputs.wheel_version }}
+    secrets:
+      GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
 
   megatron-test:
-    name: Megatron unit tests in weekly image
     needs: [plan, build-torch, build-megatron-image]
     if: needs.plan.outputs.megatron_bucket != ''
-    runs-on: hygon-bw1100-8card
-    timeout-minutes: 180
-    container:
+    uses: ./.github/workflows/megatron-test.yml
+    with:
       image: ${{ needs.build-megatron-image.outputs.image }}
-    env:
-      WHEEL_VERSION: ${{ needs.build-torch.outputs.wheel_version }}
-      TORCH_SHA: ${{ needs.plan.outputs.torch_sha }}
-      BUCKET: ${{ needs.plan.outputs.megatron_bucket }}
-      DAS_HCU_MEGATRON_WHEEL: ${{ vars.DAS_HCU_MEGATRON_WHEEL }}
-      GPUS_PER_NODE: '8'
-      DAS_HCU_CI_RUN_ID: weekly-megatron-${{ github.run_id }}-${{ github.run_attempt }}
-      DAS_HCU_CI_LOG_DIR: ${{ github.workspace }}/megatron-source/ci-logs
-      MEGATRON_PATH: ${{ github.workspace }}/megatron-source/3rdparty/Megatron-LM
-      DTK_ENV: /opt/dtk/env.sh
-    steps:
-      - name: Checkout weekly scripts
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Checkout Megatron source
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.MEGATRON_REPOSITORY }}
-          ref: ${{ needs.plan.outputs.megatron_sha }}
-          path: megatron-source
-          persist-credentials: false
-
-      - name: Verify image
-        run: |
-          source /opt/dtk/env.sh
-          python3 -I scripts/verify_torch.py "$WHEEL_VERSION" "$TORCH_SHA" --check-devices
-
-      - name: Run selected Megatron unit tests
-        working-directory: megatron-source
-        run: |
-          mkdir -p "$DAS_HCU_CI_LOG_DIR"
-          source tests/bw1100/ci/prepare_workspace.sh
-          bash tests/bw1100/pr/run_unit_tests.sh 2>&1 | tee "$DAS_HCU_CI_LOG_DIR/test.log"
-
-      - name: Verify Torch after testing
-        if: always()
-        run: |
-          if [[ -f scripts/verify_torch.py ]]; then
-            python3 -I scripts/verify_torch.py "$WHEEL_VERSION" "$TORCH_SHA"
-          fi
-
-      - name: Upload Megatron logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: megatron-unit-logs
-          path: megatron-source/ci-logs/
-          if-no-files-found: warn
-          retention-days: 14
-          overwrite: true
-
-      - name: Cleanup
-        if: always()
-        run: |
-          if [[ -f megatron-source/tests/bw1100/ci/cleanup.sh ]]; then
-            bash megatron-source/tests/bw1100/ci/cleanup.sh
-          fi
+      megatron_repository: ${{ vars.MEGATRON_REPOSITORY || 'HYGON-AI/Megatron-LM-das' }}
+      megatron_sha: ${{ needs.plan.outputs.megatron_sha }}
+      torch_sha: ${{ needs.plan.outputs.torch_sha }}
+      wheel_version: ${{ needs.build-torch.outputs.wheel_version }}
+      bucket: ${{ needs.plan.outputs.megatron_bucket }}
 
   summary:
     name: Weekly summary
     needs: [plan, build-torch, build-megatron-image, torch-full, megatron-test]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: hygon-cpu
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       BUILD_RESULT: ${{ needs.build-torch.result }}
@@ -408,19 +180,14 @@ jobs:
       MEGATRON_RESULT: ${{ needs.megatron-test.result }}
       IMAGE: ${{ needs.build-megatron-image.outputs.image }}
       BUCKET: ${{ needs.plan.outputs.megatron_bucket }}
+      TORCH_SHA: ${{ needs.plan.outputs.torch_sha }}
+      MEGATRON_SHA: ${{ needs.plan.outputs.megatron_sha }}
+      WHEEL_VERSION: ${{ needs.build-torch.outputs.wheel_version }}
     steps:
+      - name: Checkout weekly scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Summarize run
-        run: |
-          {
-            echo '## HCU weekly results'
-            echo "- Plan: ${PLAN_RESULT}"
-            echo "- Torch build: ${BUILD_RESULT}"
-            echo "- Megatron image build: ${IMAGE_RESULT}"
-            echo "- Image: ${IMAGE:-unavailable}"
-            echo "- Torch full job: ${TORCH_RESULT} (report-only policy; see test reports for case failures)"
-            echo "- Megatron unit job: ${MEGATRON_RESULT} (bucket: ${BUCKET:-not configured})"
-          } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$PLAN_RESULT" == success && "$BUILD_RESULT" == success && "$IMAGE_RESULT" == success && "$TORCH_RESULT" == success ]]
-          if [[ -n "$BUCKET" ]]; then
-            [[ "$MEGATRON_RESULT" == success ]]
-          fi
+        run: bash scripts/summary.sh

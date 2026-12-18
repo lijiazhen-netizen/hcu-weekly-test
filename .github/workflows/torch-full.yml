@@ -1,0 +1,93 @@
+name: Torch Full Test
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      torch_repository:
+        type: string
+        required: true
+      torch_sha:
+        type: string
+        required: true
+      wheel_version:
+        type: string
+        required: true
+    secrets:
+      GITLAB_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Megatron weekly image digest
+        type: string
+        required: true
+      torch_repository:
+        description: Torch source repository
+        type: string
+        default: HYGON-AI/pytorch-das
+        required: true
+      torch_sha:
+        description: Commit used to build Torch in the image
+        type: string
+        required: true
+      wheel_version:
+        description: Full version of the installed Torch wheel
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  full:
+    name: Torch full test in Megatron image
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 4320
+    container:
+      image: ${{ inputs.image }}
+    env:
+      WHEEL_VERSION: ${{ inputs.wheel_version }}
+      TORCH_SHA: ${{ inputs.torch_sha }}
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      HCU_TORCH_CI_VERSION: ${{ vars.HCU_TORCH_CI_VERSION || '0.5.10' }}
+      PYTHONPATH: ''
+    steps:
+      - name: Checkout weekly scripts
+        id: weekly-scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout the compiled Torch commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.torch_repository }}
+          ref: ${{ inputs.torch_sha }}
+          path: torch-source
+          persist-credentials: false
+
+      - name: Run full test
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: bash scripts/test_torch.sh
+
+      - name: Verify Torch and write test summary
+        if: always() && steps.weekly-scripts.outcome == 'success'
+        run: bash scripts/report_torch.sh
+
+      - name: Upload full test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: torch-full-reports
+          path: torch-source/test-reports/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true

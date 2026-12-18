@@ -1,0 +1,107 @@
+name: Megatron Unit Test
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      megatron_repository:
+        type: string
+        required: true
+      megatron_sha:
+        type: string
+        required: true
+      torch_sha:
+        type: string
+        required: true
+      wheel_version:
+        type: string
+        required: true
+      bucket:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Megatron weekly image digest
+        type: string
+        required: true
+      megatron_repository:
+        description: Megatron source repository
+        type: string
+        default: HYGON-AI/Megatron-LM-das
+        required: true
+      megatron_sha:
+        description: Megatron commit used to build the image
+        type: string
+        required: true
+      torch_sha:
+        description: Commit used to build Torch in the image
+        type: string
+        required: true
+      wheel_version:
+        description: Full version of the installed Torch wheel
+        type: string
+        required: true
+      bucket:
+        description: Megatron test directory/file/nodeid
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unit:
+    name: Megatron unit tests in weekly image
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 180
+    container:
+      image: ${{ inputs.image }}
+    env:
+      WHEEL_VERSION: ${{ inputs.wheel_version }}
+      TORCH_SHA: ${{ inputs.torch_sha }}
+      BUCKET: ${{ inputs.bucket }}
+      DAS_HCU_MEGATRON_WHEEL: ${{ vars.DAS_HCU_MEGATRON_WHEEL }}
+      DAS_HCU_CI_RUN_ID: weekly-megatron-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout weekly scripts
+        id: weekly-scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout Megatron source
+        id: megatron-source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.megatron_repository }}
+          ref: ${{ inputs.megatron_sha }}
+          path: megatron-source
+          persist-credentials: false
+
+      - name: Run selected Megatron unit tests
+        run: bash scripts/test_megatron.sh
+
+      - name: Verify Torch after testing
+        if: always() && steps.weekly-scripts.outcome == 'success'
+        run: python3 -I scripts/verify_torch.py "$WHEEL_VERSION" "$TORCH_SHA"
+
+      - name: Upload Megatron logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: megatron-unit-logs
+          path: megatron-source/ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
+      - name: Cleanup
+        if: always() && steps.megatron-source.outcome == 'success'
+        run: bash megatron-source/tests/bw1100/ci/cleanup.sh
